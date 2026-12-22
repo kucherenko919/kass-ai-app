@@ -17,7 +17,7 @@ jobs:
       - name: Розпакування архіву
         run: |
           mkdir -p extracted
-          unzip -o Kass_AI_App.zip -d extracted
+          unzip -o Kass_Ai_App.zip -d extracted
 
       - name: Збереження файлів
         run: |
