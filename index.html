@@ -172,7 +172,8 @@
               <i data-lucide="timer" class="w-3 h-3 text-cyan-400"></i> Експірація
             </label>
             <select id="scanExpSelect" class="mono text-[11px] font-semibold bg-[#0b0e14] border border-[#253047] hover:border-cyan-500/50 rounded-md px-2 py-1 text-cyan-200 focus:outline-none focus:border-cyan-400">
-              <option value="auto">Авто (ТФ)</option>
+              <option value="otcharts" ${s.dataSource === 'otcharts' ? 'selected' : ''}>OTCharts (Pocket Option OTC · ≤3с)</option>
+                  <option value="auto">Авто (ТФ)</option>
               <option value="5">5 сек</option>
               <option value="10">10 сек</option>
               <option value="15">15 сек</option>
@@ -1091,19 +1092,24 @@
       // Test ALL presets for EVERY indicator (including those already >= 52% WR) and upgrade only when better
       const findBetterPreset = (f, currentIdx, rec) => {
         if (f.presets.length <= 1) return { idx: currentIdx, improved: false, bestWr: 0, curWr: 0 };
+        const isWinner = rec && rec.total >= 15 && rec.wr >= 52;
+        const minSamples = isWinner ? 50 : 8;
+        const minDelta = isWinner ? 2.0 : 1.5;
         // Prefer real accumulated multi-pair background preset stats when enough samples exist
         if (rec && Array.isArray(rec.bgPresetStats)) {
-          const enough = rec.bgPresetStats.filter(st => st && st.t >= 8).length >= 2;
+          const enough = rec.bgPresetStats.filter(st => st && st.t >= minSamples).length >= 2;
           if (enough) {
             let bestIdx = currentIdx, bestWr = -1, curWr = 0;
             rec.bgPresetStats.forEach((st, p) => {
               const wr = st && st.t > 0 ? (st.w / st.t) * 100 : 0;
               if (p === currentIdx) curWr = wr;
-              if (st && st.t >= 5 && wr > bestWr) { bestWr = wr; bestIdx = p; }
+              if (st && st.t >= minSamples && wr > bestWr) { bestWr = wr; bestIdx = p; }
             });
-            return { idx: bestIdx, improved: bestIdx !== currentIdx && (bestWr - curWr >= 1.5), bestWr, curWr };
+            return { idx: bestIdx, improved: bestIdx !== currentIdx && (bestWr - curWr >= minDelta), bestWr, curWr };
           }
         }
+        // Winning indicators (>= 52% WR) keep their verified preset locked until background shadow-tests prove a +2% better one
+        if (isWinner) return { idx: currentIdx, improved: false, bestWr: rec.wr, curWr: rec.wr };
         if (!ind) return { idx: currentIdx, improved: false, bestWr: 0, curWr: 0 };
         const tempProf = defaultProfile(tf);
         let bestIdx = currentIdx, bestWr = -1, curWr = 0;
@@ -1237,17 +1243,23 @@
         ? ` — пакет ${batchLimit}/${batchLimit} завершено, ваги й пресети оновлено.`
         : ` — враховано в пакеті (${batchNow}/${batchLimit}).`;
 
-      state.aiLessons.unshift({
-        time: Date.now(), symbol: getPair(pairId).symbol, tf: TF_LABELS[tf] || tf,
-        side, won, pnl, source,
-        summary: won
-          ? `WIN: підтвердили ${right.slice(0, 3).join(', ') || 'сигнал'}${batchNote}`
-          : `LOSS: помилились ${wrong.slice(0, 3).join(', ') || 'ринок/шум'}${batchNote}`
-      });
+      const _sym = getPair(pairId).symbol;
+      const _tfLbl = TF_LABELS[tf] || tf;
+      const _sum = won
+        ? `WIN: підтвердили ${right.slice(0, 3).join(', ') || 'сигнал'}${batchNote}`
+        : `LOSS: помилились ${wrong.slice(0, 3).join(', ') || 'ринок/шум'}${batchNote}`;
+      const _top = state.aiLessons[0];
+      if (_top && _top.symbol === _sym && _top.tf === _tfLbl && _top.side === side && _top.won === won && _top.source === source && source === 'Калібр.') {
+        _top.time = Date.now();
+        _top.summary = _sum;
+      } else {
+        state.aiLessons.unshift({ time: Date.now(), symbol: _sym, tf: _tfLbl, side, won, pnl, source, summary: _sum });
+      }
       if (state.aiLessons.length > 50) state.aiLessons.pop();
     }
 
     function runCalibration(tf = state.timeframe, silent = false) {
+      if (silent && state.aiProfiles[tf] && state.aiProfiles[tf].lastUpdated && state.aiProfiles[tf].calibratedTrades > 0) return;
       const pair = getPair(), bars = getSeries(pair.id, tf), ind = computeAll(bars);
       const prevHist = (state.aiProfiles[tf] && Array.isArray(state.aiProfiles[tf].calHistory)) ? [...state.aiProfiles[tf].calHistory] : [];
       const prof = state.aiProfiles[tf] = defaultProfile(tf);
@@ -1305,8 +1317,9 @@
       const stepNum = prof.calHistory.length + 1;
       const snapLabel = stepNum === 1 ? 'Початкові налаштування' : `Калібрування #${stepNum}`;
       const prevSnap = prof.calHistory.length ? prof.calHistory[prof.calHistory.length - 1] : null;
+      if (prof.calHistory.length >= 30) prof.calHistory.shift();
       prof.calHistory.push({
-        step: stepNum,
+        step: prof.calHistory.length + 1,
         label: snapLabel,
         trades: done,
         avgWr: calWr,
@@ -2890,6 +2903,74 @@
     let apiBusy = false;
     let lastApiPollMs = 0;
 
+    const OTCHARTS_KEY_DEFAULT = 'otc_live_2a19c51c5adc842c10cfffc79c123f60f2dedbed05d1bea8a78b640a05e105df';
+    const otchartsCache = {};
+    let otchartsReqCount = (() => { try { return Number(localStorage.getItem('kass_otc_reqs') || 0) || 0; } catch (e) { return 0; } })();
+
+    function toOtchartsSymbol(pair) {
+      if (!pair) return 'EURUSD_otc';
+      const base = pair.id.replace('_OTC', '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+      return pair.cat === 'OTC' ? `${base}_otc` : base;
+    }
+
+    function parseOtcTimestampMs(raw) {
+      if (raw == null) return Date.now();
+      if (typeof raw === 'number') return raw > 1e12 ? raw : raw * 1000;
+      const n = Number(raw);
+      if (Number.isFinite(n)) return n > 1e12 ? n : n * 1000;
+      const parsed = Date.parse(String(raw));
+      return Number.isFinite(parsed) ? parsed : Date.now();
+    }
+
+    async function fetchOtchartsCandles(pair, tf, manual = false) {
+      const s = state.settings;
+      const key = (s.apiKey || '').trim() || OTCHARTS_KEY_DEFAULT;
+      const tfMap = { '5s': '5s', '10s': '10s', '15s': '15s', '30s': '30s', '1m': '1m', '2m': '2m', '3m': '3m', '5m': '5m', '15m': '15m' };
+      const tfStr = tfMap[tf] || '1m';
+      const tfMs = Math.max(5000, Math.round((TF_MINUTES[tf] || 1) * 60000));
+      const sym = toOtchartsSymbol(pair);
+      const cacheKey = `${sym}_${tfStr}`;
+      const cached = otchartsCache[cacheKey];
+      // Protect free 200 req/month quota: reuse cached candles for 60s unless manual refresh
+      if (!manual && cached && (Date.now() - cached.ts) < 60000) return cached;
+
+      const venue = pair.cat === 'OTC' ? 'otc' : 'fx';
+      const url = `https://otcharts.com/v1/candles?venue=${venue}&symbol=${encodeURIComponent(sym)}&timeframe=${encodeURIComponent(tfStr)}&limit=100`;
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const tmr = ctrl ? setTimeout(() => ctrl.abort(), 3000) : null;
+      try {
+        const resp = await fetch(url, {
+          headers: { 'Authorization': `Bearer ${key}` },
+          signal: ctrl ? ctrl.signal : undefined
+        });
+        if (tmr) clearTimeout(tmr);
+        otchartsReqCount++;
+        try { localStorage.setItem('kass_otc_reqs', String(otchartsReqCount)); } catch (e) {}
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const raw = await resp.json();
+        const arr = Array.isArray(raw) ? raw : (Array.isArray(raw.candles) ? raw.candles : (Array.isArray(raw.data) ? raw.data : []));
+        const bars = arr.map(k => ({
+          t: parseOtcTimestampMs(k.t ?? k.time ?? k.timestamp ?? k.ts),
+          o: parseFloat(k.o ?? k.open), h: parseFloat(k.h ?? k.high), l: parseFloat(k.l ?? k.low), c: parseFloat(k.c ?? k.close),
+          v: parseFloat(k.v ?? k.volume ?? 10)
+        })).filter(b => [b.o, b.h, b.l, b.c].every(Number.isFinite));
+        if (bars.length < 5) throw new Error('Мало свічок від OTCharts');
+        bars.sort((a, b) => a.t - b.t);
+        const lastBar = bars[bars.length - 1];
+        // Strict <= 3s staleness check past candle window (never accept a lagging quote)
+        const lagMs = Date.now() - (lastBar.t + tfMs);
+        if (lagMs > 3000) {
+          return { stale: true, lagSec: Math.round(lagMs / 1000), bars, sym };
+        }
+        const res = { stale: false, bars, sym, ts: Date.now() };
+        otchartsCache[cacheKey] = res;
+        return res;
+      } catch (e) {
+        if (tmr) clearTimeout(tmr);
+        return { error: e.message || 'timeout/CORS' };
+      }
+    }
+
     async function fetchLiveQuotes(pairId = state.activeId, tf = state.timeframe, manual = false) {
       const s = state.settings;
       if (s.dataSource === 'demo') {
@@ -2906,8 +2987,28 @@
 
       try {
         const isFxPair = (pair.cat === 'Форекс' || pair.cat === 'OTC') && pair.symbol.includes('/');
-        const effSource = s.dataSource === 'auto'
-          ? (s.customApiUrl.trim() ? 'custom' : (toBinanceSymbol(pairId) ? 'binance' : (s.apiKey.trim() ? 'twelvedata' : (isFxPair ? 'frankfurter' : 'demo'))))
+        // Use OTCharts for OTC pairs on manual scan (or when explicitly selected), with <= 3s freshness guard & automatic fallback
+        if ((s.dataSource === 'otcharts') || (manual && s.dataSource === 'auto' && pair.cat === 'OTC')) {
+          const otc = await fetchOtchartsCandles(pair, tf, manual);
+          if (otc && !otc.error && !otc.stale && otc.bars.length >= 5) {
+            state.candlesByKey[`${pairId}_${tf}`] = otc.bars;
+            if (!state.liveAnchors) state.liveAnchors = {};
+            state.liveAnchors[pairId] = otc.bars[otc.bars.length - 1].c;
+            s.apiStatus = `OTCharts (${otc.sym}) • свіже • запитів: ${otchartsReqCount}`;
+            s.apiStatusOk = true; s.lastApiTs = Date.now();
+            if (manual) showToast(`OTCharts LIVE: ${otc.sym} (${otc.bars.length} свічок)`, 'bull');
+            if (state.activeView === 'scan') drawChart();
+            return true;
+          } else if (otc && otc.stale) {
+            s.apiStatus = `OTCharts застаріло (+${otc.lagSec}с > 3с) → резерв`;
+            if (manual) showToast(`OTCharts запізнилось (+${otc.lagSec}с) — перейшов на резерв`, 'warn');
+          } else if (manual && s.dataSource === 'otcharts') {
+            s.apiStatus = `OTCharts недоступний (${(otc && otc.error) || 'ліміт/CORS'}) → резерв`;
+            showToast(`OTCharts: ${(otc && otc.error) || 'ліміт/CORS'} — перейшов на резерв`, 'warn');
+          }
+        }
+        const effSource = (s.dataSource === 'auto' || s.dataSource === 'otcharts')
+          ? (s.customApiUrl.trim() ? 'custom' : (toBinanceSymbol(pairId) ? 'binance' : (s.apiKey.trim() && !s.apiKey.startsWith('otc_live_') ? 'twelvedata' : (isFxPair ? 'frankfurter' : 'demo'))))
           : s.dataSource;
         if (effSource === 'demo') {
           s.apiStatus = `Авто: ${pair.symbol} (без ключа доступні крипта/золото й FX — для акцій/сировини введіть API-ключ)`;
@@ -3159,7 +3260,7 @@
       let activeHealthy = 0, activeTotal = AI_FEATURES.length;
       TF_LIST.forEach(tf => {
         let prof = state.aiProfiles[tf];
-        if (!prof || !prof.lastUpdated || prof.calibratedTrades < minCal) {
+        if (!prof || !prof.lastUpdated) {
           runCalibration(tf, true);
           prof = state.aiProfiles[tf];
           fixedNow++;
@@ -3309,6 +3410,9 @@
           const rec = prof.tracker[f.id];
           if (!rec) return;
           if (!Array.isArray(rec.bgPresetStats)) rec.bgPresetStats = f.presets.map(() => ({ w: 0, t: 0 }));
+          if (!Array.isArray(rec.bgLeadStreak) || rec.bgLeadStreak.length !== f.presets.length) {
+            rec.bgLeadStreak = f.presets.map(() => 0);
+          }
           for (let p = 0; p < f.presets.length; p++) {
             bgTempProf.tracker[f.id].presetIdx = p;
             const pv = getVotesAt(bars, ind, idx, bgTempProf)[f.id] || 0;
@@ -3316,6 +3420,28 @@
             const pWon = (pv > 0) ? priceUp : !priceUp;
             rec.bgPresetStats[p].t++;
             if (pWon) rec.bgPresetStats[p].w++;
+          }
+          // 50-trade challenger promotion rule: keep current winning preset in live basis until a challenger leads for 50 consecutive trades
+          const curIdx = rec.presetIdx || 0;
+          const curSt = rec.bgPresetStats[curIdx];
+          const curBgWr = (curSt && curSt.t > 0) ? (curSt.w / curSt.t) * 100 : (rec.wr || 50);
+          for (let p = 0; p < f.presets.length; p++) {
+            if (p === curIdx) { rec.bgLeadStreak[p] = 0; continue; }
+            const st = rec.bgPresetStats[p];
+            const pWr = (st && st.t > 0) ? (st.w / st.t) * 100 : 0;
+            if (st && st.t >= 20 && pWr > curBgWr + 0.1) {
+              rec.bgLeadStreak[p] = (rec.bgLeadStreak[p] || 0) + 1;
+              if (rec.bgLeadStreak[p] >= 50) {
+                const oldP = f.presets[curIdx];
+                rec.presetIdx = p;
+                rec.tunedCount = (rec.tunedCount || 0) + 1;
+                rec.bgLeadStreak = f.presets.map(() => 0);
+                addChangeLog('Заміна лідера (50 угод)', `${f.label} (${TF_LABELS[tf]}): ${oldP} (${curBgWr.toFixed(1)}%) → ${f.presets[p]} (${pWr.toFixed(1)}%)`);
+                break;
+              }
+            } else {
+              rec.bgLeadStreak[p] = 0;
+            }
           }
         });
         recordTradeLearning(tf, pair.id, side, won, pnl, votes, 'Фон. ШІ');
